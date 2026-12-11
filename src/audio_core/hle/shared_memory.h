@@ -1,6 +1,6 @@
-// Copyright 2016-2025 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the misc/licenses/gplv2.txt file included.
+// Copyright 2016-2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
@@ -79,11 +79,11 @@ static_assert(std::is_trivially_copyable<u32_dsp>::value, "u32_dsp isn't trivial
 //       7           0x9492                     Intermediate Mix Samples              DSP + App
 //       1           0x9E92                     Source Configuration [24]             Application
 //       3           0xA792                     Source ADPCM Coefficients [24]        Application
-//       10          0xA912                     Surround Sound Related
-//       11          0xAA12                     Surround Sound Related
-//       12          0xAAD2                     Surround Sound Related
-//       13          0xAC52                     Surround Sound Related
-//       14          0xAC5C                     Surround Sound Related
+//       10          0xA912                     Surround Special Filter               Application
+//       11          0xAA12                     Surround Speaker FIR Tables           DSP + App
+//       12          0xAAD2                     Surround Headphone FIR Tables         DSP + App
+//       13          0xAC52                     Surround Speaker IIR                  Application
+//       14          0xAC5C                     Surround Headphone IIR                Application
 //       0           0xBFFF                     Frame Counter                         Application
 //
 // #: This refers to the order in which they appear in the DspPipe::Audio DSP pipe.
@@ -280,7 +280,9 @@ struct SourceConfiguration {
             u16_le flags1_raw;
             BitField<0, 2, MonoOrStereo> mono_or_stereo;
             BitField<2, 2, Format> format;
+            BitField<4, 1, u16> front_bypass;
             BitField<5, 1, u16> fade_in;
+            BitField<6, 1, u16> surround_front;
         };
 
         /// ADPCM Predictor (4 bit) and Scale (4 bit)
@@ -329,6 +331,12 @@ struct DspConfiguration {
     union {
         u32_le dirty_raw;
 
+        BitField<0, 1, u32> surround_special_filter_dirty;
+        BitField<1, 1, u32> surround_speaker_fir_dirty;
+        BitField<2, 1, u32> surround_headphone_fir_dirty;
+        BitField<3, 1, u32> surround_speaker_iir_dirty;
+        BitField<4, 1, u32> surround_headphone_iir_dirty;
+        BitField<5, 1, u32> surround_iir_enable_dirty;
         BitField<6, 1, u32> aux_front_bypass_0_dirty;
         BitField<7, 1, u32> aux_front_bypass_1_dirty;
         BitField<8, 1, u32> aux_bus_enable_0_dirty;
@@ -372,7 +380,7 @@ struct DspConfiguration {
 
     u16_le surround_depth;
     u16_le surround_speaker_position;
-    INSERT_PADDING_DSPWORDS(1); ///< TODO: Surround sound related
+    u16_le surround_iir_enable;
     u16_le rear_ratio;
     std::array<u16_le, 2> aux_front_bypass;
     std::array<u16_le, 2> aux_bus_enable;
@@ -397,10 +405,12 @@ struct DspConfiguration {
 
         u16_le enable;
         INSERT_PADDING_DSPWORDS(1);
+        /// Number of channels the effect processes, starting at channel 0. The other channels pass
+        /// through unchanged. Value 0 bypasses the effect and value above 4 is ignored.
         u16_le outputs;
         /// The application allocates a block of memory for the DSP to use as a work buffer.
         u32_dsp work_buffer_address;
-        /// Frames to delay by
+        /// Frames to delay by, 0 delays by one frame.
         u16_le frame_count;
 
         // Coefficients
@@ -411,8 +421,51 @@ struct DspConfiguration {
 
     DelayEffect delay_effect[2];
 
+    /**
+     * Reverb effect. Two comb filters, the second one subtracted, an all-pass filter and a low-pass
+     * filter, after a pre-delay, plus a separate early reflection tap.
+     */
     struct ReverbEffect {
-        INSERT_PADDING_DSPWORDS(26); ///< TODO
+        /// These dirty flags are set by the application when it updates the fields in this struct.
+        /// The DSP clears these each audio frame.
+        union {
+            u16_le dirty_raw;
+            BitField<0, 1, u16> enable_dirty;
+            BitField<1, 1, u16> work_buffer_address_dirty;
+            BitField<2, 1, u16> other_dirty; ///< Set when anything else has been changed
+        };
+
+        u16_le enable;
+        INSERT_PADDING_DSPWORDS(1);
+        /// Number of channels to be processed, as in DelayEffect.
+        u16_le outputs;
+
+        /// The application allocates the work buffers the DSP uses for each delay line.
+        u32_dsp early_delay_buffer_address;
+        u32_dsp pre_delay_buffer_address;
+        std::array<u32_dsp, 2> comb_buffer_address;
+        u32_dsp all_pass_buffer_address;
+
+        /// Delay line lengths, in frames of samples_per_frame samples each, 0 is one frame.
+        u16_le early_delay_frame_count;
+        u16_le pre_delay_frame_count;
+        std::array<u16_le, 2> comb_frame_count;
+        u16_le all_pass_frame_count;
+
+        // All of the following values are signed fixed point with 7 fractional bits.
+
+        /// Gain applied to the early reflection tap.
+        s16_le early_g;
+        /// Gain applied to the late (comb + all-pass) signal when fused with the early tap.
+        s16_le fused_g;
+        /// All-pass filter coefficient.
+        s16_le all_pass_coef;
+        /// Comb filter feedback coefficients.
+        std::array<s16_le, 2> comb_coef;
+
+        /// Single pole low-pass filter on the all-pass output, a * x[n] + b * y[n - 1].
+        s16_le a;
+        s16_le b;
     };
 
     ReverbEffect reverb_effect[2];
@@ -477,6 +530,30 @@ struct DspDebug {
 };
 ASSERT_DSP_STRUCT(DspDebug, 0x260);
 
+/// Surround coefficients the application may write to replace the ones in firmware. The firmware
+/// reads them when their dirty flag is set in DspConfiguration.
+struct SurroundSpecialFilter {
+    /// The first 124 words are the direct path fitler, the next 124 the cross path filter.
+    std::array<s16_le, 0x100> coefficients;
+};
+ASSERT_DSP_STRUCT(SurroundSpecialFilter, 0x200);
+
+constexpr std::size_t surround_speaker_taps = 0x30;
+constexpr std::size_t surround_headphone_taps = 0x60;
+
+template <std::size_t taps>
+struct SurroundFirTables {
+    std::array<std::array<s16_le, taps>, 4> tables;
+};
+ASSERT_DSP_STRUCT(SurroundFirTables<surround_speaker_taps>, 0x180);
+ASSERT_DSP_STRUCT(SurroundFirTables<surround_headphone_taps>, 0x300);
+
+struct SurroundIir {
+    /// Signed Q30 biquad coefficients b0, b1, b2, a1, a2.
+    std::array<u32_dsp, 5> coefficients;
+};
+ASSERT_DSP_STRUCT(SurroundIir, 0x14);
+
 struct SharedMemory {
     /// Padding
     INSERT_PADDING_DSPWORDS(0x400);
@@ -499,25 +576,17 @@ struct SharedMemory {
 
     AdpcmCoefficients adpcm_coefficients;
 
-    struct {
-        INSERT_PADDING_DSPWORDS(0x100);
-    } unknown10;
+    SurroundSpecialFilter surround_special_filter;
 
-    struct {
-        INSERT_PADDING_DSPWORDS(0xC0);
-    } unknown11;
+    SurroundFirTables<surround_speaker_taps> surround_speaker_fir;
 
-    struct {
-        INSERT_PADDING_DSPWORDS(0x180);
-    } unknown12;
+    SurroundFirTables<surround_headphone_taps> surround_headphone_fir;
 
-    struct {
-        INSERT_PADDING_DSPWORDS(0xA);
-    } unknown13;
+    SurroundIir surround_speaker_iir;
 
-    struct {
-        INSERT_PADDING_DSPWORDS(0x13A3);
-    } unknown14;
+    SurroundIir surround_headphone_iir;
+
+    INSERT_PADDING_DSPWORDS(0x1399);
 
     u16_le frame_counter;
 };
@@ -560,15 +629,15 @@ static_assert(offsetof(SharedMemory, compressor) % 2 == 0,
               "Structures in HLE::SharedMemory must be 2-byte aligned");
 static_assert(offsetof(SharedMemory, dsp_debug) % 2 == 0,
               "Structures in HLE::SharedMemory must be 2-byte aligned");
-static_assert(offsetof(SharedMemory, unknown10) % 2 == 0,
+static_assert(offsetof(SharedMemory, surround_special_filter) % 2 == 0,
               "Structures in HLE::SharedMemory must be 2-byte aligned");
-static_assert(offsetof(SharedMemory, unknown11) % 2 == 0,
+static_assert(offsetof(SharedMemory, surround_speaker_fir) % 2 == 0,
               "Structures in HLE::SharedMemory must be 2-byte aligned");
-static_assert(offsetof(SharedMemory, unknown12) % 2 == 0,
+static_assert(offsetof(SharedMemory, surround_headphone_fir) % 2 == 0,
               "Structures in HLE::SharedMemory must be 2-byte aligned");
-static_assert(offsetof(SharedMemory, unknown13) % 2 == 0,
+static_assert(offsetof(SharedMemory, surround_speaker_iir) % 2 == 0,
               "Structures in HLE::SharedMemory must be 2-byte aligned");
-static_assert(offsetof(SharedMemory, unknown14) % 2 == 0,
+static_assert(offsetof(SharedMemory, surround_headphone_iir) % 2 == 0,
               "Structures in HLE::SharedMemory must be 2-byte aligned");
 
 #undef INSERT_PADDING_DSPWORDS
